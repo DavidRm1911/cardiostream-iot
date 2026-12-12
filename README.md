@@ -1,397 +1,80 @@
-# CardioStream IoT Framework
+# CardioStream IoT: ECG prototype for Heartly
 
-**Release v1.0** | C++ Framework for Continuous Biomedical Signal Processing on ESP32
+This is the early ECG acquisition and streaming prototype for **Heartly**, my Software Engineering thesis at UPC on remote arrhythmia detection. It is a small C++ library for the ESP32 that reads a continuous signal, buffers it, cuts it into windows and calls your code for each window. It also includes a Wokwi simulation that sends window summaries to AWS IoT Core over MQTT.
 
----
+The code here is the prototype, not the full thesis system. The full Heartly system is described below, and its code is not in this repository.
 
-## Overview
+## What is in this repository
 
-**CardioStream IoT Framework** is a lightweight, real-time C++ framework for processing continuous biomedical signals (ECG, EMG, PPG, etc.) on embedded systems like the **ESP32**. It provides a clean pipeline architecture for ingesting sensor data, buffering samples, extracting analysis windows, and triggering callbacks for custom signal processing.
+The library has four headers:
 
-### Key Characteristics
+- `IBiomedicalSensor.h` is the interface for a sensor. You implement `readSample()`, `getSamplingRate()` and `getSensorId()`.
+- `SignalBuffer.h` is a circular buffer template.
+- `WindowExtractor.h` groups samples into fixed windows, with an optional step size for overlap.
+- `BiomedicalPipeline.h` ties them together. You inherit from it and override `onWindowReady()`.
 
-- ✅ **Continuous Signal Stream Processing** — optimized for real-time ECG/EMG/PPG data
-- ✅ **Memory Efficient** — circular ring buffer prevents fragmentation
-- ✅ **Non-Blocking** — all operations run in O(1) constant time
-- ✅ **Hardware-Agnostic Interface** — implement `IBiomedicalSensor` for any sensor
-- ✅ **Virtual Callback Pattern** — inherit `BiomedicalPipeline` and override `onWindowReady()`
-- ✅ **Template-Based Buffer** — supports any numeric type (float, int, double)
+The Wokwi simulation (`cardio-wokwi/cardio-wokwi/src/main.cpp`) runs on an ESP32 with an OLED screen, an RGB LED and a buzzer. The ECG comes from a mock AD8232 sensor that generates a synthetic waveform with noise and injects a high-amplitude window every fifth window. For each 256-sample window it computes the mean and standard deviation, and it marks the window as an anomaly when the standard deviation is above 1.5. That is a simple threshold, not a trained model. It shows the state on the OLED and the LED, beeps on an anomaly, and, if connected, publishes a JSON message with the patient id, window index, mean, standard deviation and anomaly flag to the MQTT topic `cardio/ecg/P001` on AWS IoT Core. The connection uses TLS on port 443.
 
-### Use Cases
-
-- 📊 Heart rate monitoring (ECG-based wearables)
-- 💪 Muscle fatigue detection (EMG analysis)
-- 🩸 Blood oxygen monitoring (PPG signals)
-- 🧠 Neurotechnology applications (EEG/BCI)
-- ⏱️ Real-time feature extraction from time-series data
-
----
-
-## Architecture
-
-### Why Pipeline, Not CQRS?
-
-**CQRS (Command Query Responsibility Segregation)** separates commands (state changes) from queries (reads), with emphasis on **discrete, event-driven** systems. Biomedical signal processing is fundamentally different:
-
-| Aspect | CQRS | CardioStream Pipeline |
-|--------|------|----------------------|
-| **Nature** | Discrete events (user action, button press) | Continuous stream (ECG samples @ 250 Hz) |
-| **Unit of Work** | Single command/query | Stream of samples → Window of N samples |
-| **Latency** | Event-driven (ms to s) | Real-time critical (<4ms/sample @ 250Hz) |
-| **Buffering** | Event log or command queue | Fixed-size ring buffer (circular) |
-| **Concurrency Model** | Read/Write separation | Sample-by-sample ingestion → callback dispatch |
-| **Overhead** | Event serialization, routing | O(1) per sample, minimal allocation |
-
-**Pipeline advantages for continuous signals:**
-
-1. **Natural Progression** — Sample → Buffer → Window → Callback mirrors real biomedical acquisition
-2. **Zero-Copy Geometry** — Ring buffer avoids malloc/free per sample; crucial for embedded systems
-3. **Predictable Latency** — O(1) per tick() guaranteed; no event routing overhead
-4. **Windowing Native** — Signal analysis typically works on fixed windows (256 samples @ 250Hz = 1 second); CQRS would fragment into 256 events
-
----
-
-## Class Diagram
+## Repository layout
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│ IBiomedicalSensor (Abstract Interface)                          │
-├─────────────────────────────────────────────────────────────────┤
-│ + readSample() : float                                          │
-│ + getSamplingRate() : int                                       │
-│ + getSensorId() : String                                        │
-└──────────────────────┬──────────────────────────────────────────┘
-                       │ implements
-                       │
-        ┌──────────────┴──────────────────┐
-        │                                 │
-        ▼                                 ▼
-┌──────────────────────────┐    ┌──────────────────────────┐
-│ MockAD8232Sensor         │    │ CustomSensor             │
-├──────────────────────────┤    ├──────────────────────────┤
-│ - sampleCount : ulong    │    │ - state : ...            │
-│ - samplingRate : int     │    │ - calibration : ...      │
-├──────────────────────────┤    ├──────────────────────────┤
-│ - getGaussianNoise()     │    │ + readSample()           │
-│ + readSample() : float   │    │ + getSamplingRate()      │
-│ + getSamplingRate() : int│    │ + getSensorId()          │
-│ + getSensorId() : String │    │ + customMethod()         │
-└──────────────────────────┘    └──────────────────────────┘
-
-
-┌─────────────────────────────────────────────────────────────────┐
-│ BiomedicalPipeline (Base Class)                                 │
-├─────────────────────────────────────────────────────────────────┤
-│ # sensor : IBiomedicalSensor*                                   │
-│ # buffer : SignalBuffer<float>                                  │
-│ # extractor : WindowExtractor                                   │
-├─────────────────────────────────────────────────────────────────┤
-│ + BiomedicalPipeline(sensor, windowSize, stepSize)              │
-│ + tick() : void                                                 │
-│ # onWindowReady(window*, size) : void [VIRTUAL]                │
-│ + getSensor() : IBiomedicalSensor*                              │
-│ + getBufferSize() : int                                         │
-│ + reset() : void                                                │
-└──────────────────────┬──────────────────────────────────────────┘
-                       │ inherits + overrides onWindowReady()
-                       │
-                       ▼
-               ┌────────────────────────┐
-               │ CardioStreamApp        │
-               ├────────────────────────┤
-               │ - windowCount : ulong  │
-               ├────────────────────────┤
-               │ - computeMean()        │
-               │ - computeVariance()    │
-               │ + onWindowReady()      │
-               │ + getWindowCount()     │
-               └────────────────────────┘
-
-
-Composition: BiomedicalPipeline contains SignalBuffer + WindowExtractor
-
-┌─────────────────────────────────────────────────────────────────┐
-│ SignalBuffer<T> (Template Ring Buffer)                          │
-├─────────────────────────────────────────────────────────────────┤
-│ - buffer : T*                                                   │
-│ - head : int                                                    │
-│ - count : int                                                   │
-│ - maxSize : int                                                 │
-├─────────────────────────────────────────────────────────────────┤
-│ + push(value : T) : void                                        │
-│ + getWindow(out*, size) : bool                                  │
-│ + isFull() : bool                                               │
-│ + size() : int                                                  │
-│ + reset() : void                                                │
-└─────────────────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────────────────┐
-│ WindowExtractor                                                 │
-├─────────────────────────────────────────────────────────────────┤
-│ - windowSize : int                                              │
-│ - stepSize : int                                                │
-│ - sampleCounter : int                                           │
-├─────────────────────────────────────────────────────────────────┤
-│ + extract(buf&, window*) : bool                                 │
-│ + getWindowSize() : int                                         │
-│ + getStepSize() : int                                           │
-│ + reset() : void                                                │
-└─────────────────────────────────────────────────────────────────┘
-
-
-Data Flow:
-┌───────────────────────────────────────────────────────────────────┐
-│ Sensor                                                            │
-│ readSample()                                                      │
-│ ↓                                                                 │
-│ ┌─ buffer.push(sample) ─────┐                                    │
-│ │ [Ring Buffer]             │                                    │
-│ │ [samples...← new sample]  │                                    │
-│ └──────────────────┬────────┘                                    │
-│                    ↓                                              │
-│ extractor.extract(buffer, window)                                │
-│ Returns: bool                                                    │
-│ If stepSize samples collected && buffer ≥ windowSize:            │
-│   ✓ Copy last windowSize samples to 'window'                     │
-│   ✓ Return true                                                  │
-│ Else:                                                            │
-│   ✗ Return false                                                 │
-│                    ↓                                              │
-│ onWindowReady(window, size)  [Callback]                          │
-│ User processes: mean, variance, cloud send, ML inference, etc.   │
-│                                                                   │
-└───────────────────────────────────────────────────────────────────┘
+cardio-wokwi/cardio-wokwi/
+  platformio.ini                 PlatformIO config (board esp32dev, Arduino framework)
+  wokwi.toml                     Wokwi config
+  diagram.json                   Wokwi circuit (ESP32, OLED, buzzer, RGB LED)
+  src/main.cpp                   Wokwi simulation with AWS IoT Core over MQTT
+  src/secrets.h.example          Template for the AWS IoT certificates (no real values)
+  get_timestamp.py               Writes the build time used as a fallback clock
+  lib/cardiostream/              The library headers listed above
+examples/ecg_brazalete/main.cpp  Standalone example with a mock AD8232 sensor
+CMakeLists.txt                   Desktop build file (see note below)
+LICENSE                          MIT
 ```
 
----
+Note on the desktop build. `CMakeLists.txt` and the example look for the headers in `src/`, but the headers are now under `cardio-wokwi/cardio-wokwi/lib/cardiostream/`. The PlatformIO project is the one that matches the current layout.
 
-## Usage Example
+## Running the Wokwi simulation
 
-### 1. Create a Custom Sensor
-
-Implement `IBiomedicalSensor`:
-
-```cpp
-class MyAD8232 : public IBiomedicalSensor {
-private:
-    int adcPin;
-    int samplingRate;
-    
-public:
-    MyAD8232(int pin, int rate) 
-        : adcPin(pin), samplingRate(rate) {}
-    
-    float readSample() override {
-        return analogRead(adcPin) * 3.3f / 4095.0f;  // Convert to mV
-    }
-    
-    int getSamplingRate() override {
-        return samplingRate;  // e.g., 250 Hz
-    }
-    
-    String getSensorId() override {
-        return "AD8232_Channel_1";
-    }
-};
-```
-
-### 2. Create a Processing App
-
-Inherit from `BiomedicalPipeline`:
-
-```cpp
-class HeartRateMonitor : public BiomedicalPipeline {
-public:
-    HeartRateMonitor(IBiomedicalSensor* sensor) 
-        : BiomedicalPipeline(sensor, 256) {}  // 256 samples = 1 sec @ 250Hz
-    
-    void onWindowReady(float* window, int size) override {
-        // Implement your signal processing here
-        float mean = computeMean(window, size);
-        float rms = computeRMS(window, size);
-        
-        // Example: detect R-peaks, estimate heart rate
-        int bpm = estimateHeartRate(window, size);
-        
-        // Send to cloud / update display / trigger alert
-        sendToCloud(bpm);
-    }
-    
-private:
-    float computeMean(float* data, int size) {
-        float sum = 0.0f;
-        for (int i = 0; i < size; i++) sum += data[i];
-        return sum / size;
-    }
-    
-    float computeRMS(float* data, int size) {
-        float sumSq = 0.0f;
-        for (int i = 0; i < size; i++) sumSq += data[i] * data[i];
-        return sqrtf(sumSq / size);
-    }
-    
-    int estimateHeartRate(float* window, int size) {
-        // Your heart rate algorithm here
-        // e.g., FFT-based peak detection, wavelet transform, etc.
-        return 72;  // placeholder
-    }
-    
-    void sendToCloud(int bpm) {
-        // WiFi/MQTT publish
-    }
-};
-```
-
-### 3. Setup & Loop
-
-```cpp
-HeartRateMonitor* monitor = nullptr;
-
-void setup() {
-    Serial.begin(115200);
-    
-    // Create sensor
-    IBiomedicalSensor* sensor = new MyAD8232(A0, 250);
-    
-    // Create app
-    monitor = new HeartRateMonitor(sensor);
-    
-    Serial.print("Started: ");
-    Serial.println(monitor->getSensor()->getSensorId());
-}
-
-void loop() {
-    // Call tick() repeatedly; onWindowReady() fires automatically
-    monitor->tick();
-    
-    // For 250 Hz sampling: tick every 4ms
-    delayMicroseconds(4000);
-}
-```
-
----
-
-## Configuration & Parameters
-
-### Window Size
-
-- **Default**: 256 samples
-- **At 250 Hz ECG**: 256 / 250 = 1.024 seconds per window
-- **At 500 Hz EMG**: 256 / 500 = 0.512 seconds per window
-- **Trade-off**: Larger windows = more context, higher latency; smaller = faster response, less data
-
-```cpp
-BiomedicalPipeline* pipeline = new MyApp(sensor, 512);  // 512-sample windows
-```
-
-### Step Size (Window Overlap)
-
-- **Default**: equals windowSize (non-overlapping)
-- **Example**: `WindowExtractor(256, 128)` → 50% overlap
-
-```cpp
-BiomedicalPipeline* pipeline = new MyApp(sensor, 256, 128);  // 50% overlap
-```
-
-### Sampling Rate
-
-Set in your `IBiomedicalSensor` implementation. Common rates:
-
-- **250 Hz** — Standard clinical ECG
-- **500 Hz** — Higher-precision EMG
-- **100 Hz** — Simple heart rate (PPG)
-
----
-
-## Performance Characteristics
-
-| Operation | Time Complexity | Space | Notes |
-|-----------|-----------------|-------|-------|
-| `tick()` | O(1) | O(windowSize) | Ring buffer + window extraction |
-| `push()` | O(1) | — | Single assignment + modulo |
-| `getWindow()` | O(windowSize) | — | Copies windowSize floats |
-| `extract()` | O(1) | — | Counter check + getWindow call |
-| **Memory Overhead** | — | ~2KB (256-sample float buffer) | Minimal for embedded systems |
-
-**Real-time Safety:**
-- 250 Hz ECG @ 256-sample window: window fires every 1.024 seconds
-- `tick()` must complete in < 4ms (for 250 Hz sample rate)
-- No dynamic allocation during `tick()` → predictable latency
-
----
-
-## File Structure
-
-```
-CardioStream-IoT-Framework/
-├── src/
-│   ├── IBiomedicalSensor.h       # Abstract sensor interface
-│   ├── SignalBuffer.h             # Circular ring buffer template
-│   ├── WindowExtractor.h          # Window extraction logic
-│   └── BiomedicalPipeline.h       # Orchestrator base class
-├── examples/
-│   └── ecg_brazalete/
-│       └── main.cpp               # Example: MockAD8232 + CardioStreamApp
-├── CMakeLists.txt                 # Build configuration
-└── README.md                      # This file
-```
-
----
-
-## Building & Running
-
-### For ESP32 (Arduino IDE)
-
-1. Copy `src/` to your Arduino libraries folder
-2. Include in your sketch: `#include "BiomedicalPipeline.h"`
-3. Implement your sensor and app classes
-4. Build & upload to ESP32
-
-### For Desktop / Testing (CMake)
+1. Install [PlatformIO](https://platformio.org/).
+2. Copy `src/secrets.h.example` to `src/secrets.h` and fill in your AWS IoT endpoint and certificates. Without valid values the simulation still runs, but it shows AWS as offline and does not publish.
+3. Build and start the Wokwi simulation:
 
 ```bash
-cd CardioStream-IoT-Framework
-mkdir build && cd build
-cmake ..
-make
-
-# Run example
-./cardiostream_ecg_demo
+cd cardio-wokwi/cardio-wokwi
+pio run
 ```
 
-**Note**: Desktop build requires mocking `Arduino.h` header.
+Then open the project in the Wokwi extension or at [wokwi.com](https://wokwi.com) and start the simulation.
 
----
+## About Heartly (full thesis system)
 
-## Future Extensions
+Heartly is an interoperable system that uses deep learning to detect cardiac arrhythmias early in high-risk patients and notifies patients, doctors and relatives. I work on it with a thesis partner as part of the UPC Software Engineering thesis.
 
-- **Signal Processing Library**: FFT, wavelet transforms, filtering
-- **Machine Learning**: Real-time inference for arrhythmia detection
-- **Cloud Integration**: AWS IoT, Azure IoT Hub adapters
-- **Multi-Sensor Support**: Fuse ECG + PPG + IMU data
-- **Logging Framework**: SD card or cloud storage for signal recording
-- **Visualization**: Web dashboard for real-time monitoring
+The current design works like this:
 
----
+1. A Polar H10 chest strap sends single-lead ECG at 130 Hz over Bluetooth Low Energy (GATT profile).
+2. A Flutter app reads the signal, splits it into sliding windows and sends it to the backend.
+3. An API Gateway with Amazon Cognito tokens forwards the windows to a .NET 10 backend on AWS Lambda.
+4. The backend calls a CNN model (E12) on Amazon SageMaker, which classifies beats as normal, supraventricular or ventricular ectopic.
+5. Clinical events go through Amazon EventBridge to notification (Amazon SNS, push and SMS), audit storage in DynamoDB, and a FHIR publisher.
+6. The FHIR publisher turns each event into an HL7 FHIR R4 Observation aligned with the IPS profile and publishes it on a HAPI FHIR server.
+
+Some results from the thesis evaluation:
+
+- The model was evaluated on MIT-BIH and INCART. E12 reached an F1-macro of 0.748 on the independent test split.
+- Load tests with Locust, framed with ISO/IEC 25010, measured a p95 latency of 457 ms with the real E12 model and 100 simulated patients, against a target of under 3 seconds. The same run had a p50 of 247 ms.
+- Across 143 anomaly events, notification took 336 ± 74 ms (median) and FHIR publication took 1,304 ± 117 ms.
+- An episode aggregator brought the alert rate from 630.7 to 6.35 alerts per hour. It works when alerts are queried, so this is not an end-to-end reduction of notifications.
+- FHIR resources passed local validation against the IPS v1.1.0 profile. Validation on the public HAPI server did not pass, because that server does not have the IPS profile loaded.
+- The system was evaluated with simulated ECG from MIT-BIH recordings. It has not been tested yet with live acquisition from the physical device.
+- A paper on Heartly was submitted to ICECCME 2026.
+
+Adapting the FHIR output to Peru's CorePE profile is a future design idea and is not implemented.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
 
----
-
-## References
-
-- **ESP32 Developer Guide**: https://docs.espressif.com/projects/esp-idf/
-- **AD8232 ECG Sensor**: https://learn.sparkfun.com/tutorials/ad8232-heart-rate-monitor-sensor
-- **Real-time Systems Design**: Liu & Layland (1973), Rate-Monotonic Scheduling
-- **Signal Processing on Microcontrollers**: O'Flynn & Ryan (2015)
-
----
-
-**Questions or Issues?**
+## Contact
 
 Open an issue, or reach me on [LinkedIn](https://www.linkedin.com/in/davidigalloquintana/).
-
-Happy biomedical signal processing! 🫀
-
