@@ -376,7 +376,7 @@ make
 
 ## License
 
-MIT License — Feel free to use, modify, and distribute.
+MIT License. See [LICENSE](LICENSE).
 
 ---
 
@@ -391,7 +391,7 @@ MIT License — Feel free to use, modify, and distribute.
 
 **Questions or Issues?**
 
-Open an issue or email: [your contact]
+Open an issue, or reach me on [LinkedIn](https://www.linkedin.com/in/davidigalloquintana/).
 
 Happy biomedical signal processing! 🫀
 
